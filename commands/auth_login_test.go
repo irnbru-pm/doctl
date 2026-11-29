@@ -16,17 +16,15 @@ package commands
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/mock/gomock"
 
 	"github.com/digitalocean/doctl"
 	"github.com/digitalocean/doctl/do"
@@ -34,7 +32,7 @@ import (
 )
 
 func TestRunAuthLogin(t *testing.T) {
-	config, token := newOAuthTestCmdConfig(t, "https://cloud.example.com")
+	config, token, fixture := newOAuthTestCmdConfig(t)
 
 	var capturedOpts oauth.LoginOptions
 	stubOAuthLogin(t, func(_ context.Context, opts oauth.LoginOptions) (*oauth.Token, error) {
@@ -54,20 +52,21 @@ func TestRunAuthLogin(t *testing.T) {
 
 	assert.Equal(t, oauth.DefaultClientID, capturedOpts.ClientID, "doctl signs in as its own published application")
 	assert.Empty(t, capturedOpts.Scopes, "without --scopes the authorization screen decides the permissions")
-	assert.Equal(t, "https://cloud.example.com/v1/oauth/token", capturedOpts.Metadata.TokenEndpoint)
+	assert.Equal(t, oauth.ServerMetadataFor(oauth.DefaultIssuer).TokenEndpoint, capturedOpts.Metadata.TokenEndpoint)
 	assert.False(t, capturedOpts.NoBrowser)
 
 	state := loadOAuthTokenState(doctl.ArgDefaultContext)
 	require.NotNil(t, state)
 	assert.Equal(t, "dor_v1_refresh", state.RefreshToken)
 	assert.Equal(t, oauth.DefaultClientID, state.ClientID)
-	assert.Equal(t, "https://cloud.example.com/v1/oauth/token", state.TokenEndpoint)
+	assert.Equal(t, oauth.ServerMetadataFor(oauth.DefaultIssuer).TokenEndpoint, state.TokenEndpoint)
 	assert.False(t, state.ExpiresAt.IsZero())
 	assert.Equal(t, doctl.ArgDefaultContext, viper.GetString(doctl.ArgContext))
+	assert.Equal(t, &managedSession{Token: *token, OAuth: state}, fixture.session(t, doctl.ArgDefaultContext))
 }
 
 func TestRunAuthLoginWarnsThatTheCurrentContextIsReplaced(t *testing.T) {
-	config, _ := newOAuthTestCmdConfig(t, "https://cloud.example.com")
+	config, _, _ := newOAuthTestCmdConfig(t)
 	var out bytes.Buffer
 	config.Out = &out
 
@@ -84,7 +83,7 @@ func TestRunAuthLoginWarnsThatTheCurrentContextIsReplaced(t *testing.T) {
 }
 
 func TestRunAuthLoginPrintsTheAgentSetupPrompt(t *testing.T) {
-	config, _ := newOAuthTestCmdConfig(t, "https://cloud.example.com")
+	config, _, _ := newOAuthTestCmdConfig(t)
 	var out bytes.Buffer
 	config.Out = &out
 
@@ -98,7 +97,7 @@ func TestRunAuthLoginPrintsTheAgentSetupPrompt(t *testing.T) {
 }
 
 func TestRunAuthLoginFailureOmitsTheAgentSetupPrompt(t *testing.T) {
-	config, _ := newOAuthTestCmdConfig(t, "https://cloud.example.com")
+	config, _, _ := newOAuthTestCmdConfig(t)
 	var out bytes.Buffer
 	config.Out = &out
 
@@ -106,13 +105,13 @@ func TestRunAuthLoginFailureOmitsTheAgentSetupPrompt(t *testing.T) {
 		return nil, &oauth.AuthorizationError{Code: "access_denied"}
 	})
 
-	require.Error(t, RunAuthLogin(config))
+	require.ErrorContains(t, RunAuthLogin(config), "access_denied")
 
 	assert.NotContains(t, out.String(), "get-started.md")
 }
 
 func TestRunAuthLoginWithoutContextLeavesTheWorkingContextAlone(t *testing.T) {
-	config, _ := newOAuthTestCmdConfig(t, "https://cloud.example.com")
+	config, _, _ := newOAuthTestCmdConfig(t)
 	viper.Set(doctl.ArgContext, "your-team")
 	storeOAuthTokenState("your-team", &oauthTokenState{RefreshToken: "keep-me"})
 
@@ -130,7 +129,7 @@ func TestRunAuthLoginWithoutContextLeavesTheWorkingContextAlone(t *testing.T) {
 }
 
 func TestAuthorizationPromptIncludesTheTimeout(t *testing.T) {
-	config, _ := newOAuthTestCmdConfig(t, "https://cloud.example.com")
+	config, _, _ := newOAuthTestCmdConfig(t)
 	var out bytes.Buffer
 	config.Out = &out
 
@@ -142,7 +141,7 @@ func TestAuthorizationPromptIncludesTheTimeout(t *testing.T) {
 }
 
 func TestRunAuthLoginSwitchesToTheNamedContext(t *testing.T) {
-	config, _ := newOAuthTestCmdConfig(t, "https://cloud.example.com")
+	config, _, _ := newOAuthTestCmdConfig(t)
 	var out bytes.Buffer
 	config.Out = &out
 	Context = "your-team"
@@ -165,7 +164,7 @@ func TestRunAuthLoginSwitchesToTheNamedContext(t *testing.T) {
 // holds the token resolved for this invocation, as DIGITALOCEAN_ACCESS_TOKEN
 // would supply it, and every login flag. None of that may reach the file.
 func TestRunAuthLoginPersistsOnlyTheSignIn(t *testing.T) {
-	config, _ := newOAuthTestCmdConfig(t, "https://cloud.example.com")
+	config, _, fixture := newOAuthTestCmdConfig(t)
 	stub := withStubConfigFile(t, `access-token: saved-token
 context: default
 `)
@@ -189,28 +188,30 @@ context: default
 	written := stub.settings(t)
 	assert.Equal(t, "your-team", written[doctl.ArgContext])
 	assert.Equal(t, "saved-token", written[doctl.ArgAccessToken], "the default context's token must be left as it was")
-	assert.Equal(t, map[any]any{"your-team": "doo_v1_access"}, written[authContextsKey])
+	assert.Equal(t, map[any]any{"your-team": ""}, written[authContextsKey])
 	assert.Equal(t, "read write", written[oauthDefaultScopesConfigKey])
+	assert.NotContains(t, written, oauthTokensConfigKey)
 
-	sessions, ok := written[oauthTokensConfigKey].(map[any]any)
-	require.True(t, ok)
-	session, ok := sessions["your-team"].(map[any]any)
-	require.True(t, ok)
-	assert.Equal(t, "dor_v1_refresh", session["refresh-token"])
+	session := fixture.session(t, "your-team")
+	require.NotNil(t, session)
+	require.NotNil(t, session.OAuth)
+	assert.Equal(t, "doo_v1_access", session.Token)
+	assert.Equal(t, "dor_v1_refresh", session.OAuth.RefreshToken)
 
 	assert.NotContains(t, stub.String(), "ambient-token")
+	assert.NotContains(t, stub.String(), "doo_v1_access")
+	assert.NotContains(t, stub.String(), "dor_v1_refresh")
 	assert.NotContains(t, written, config.NS, "login flags apply to one invocation only")
 }
 
 func TestRunAuthLoginDoesNotCallTheAuthorizationServerBeforeTheBrowser(t *testing.T) {
 	var requests []string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	stubOAuthTransport(t, func(r *http.Request) (*http.Response, error) {
 		requests = append(requests, r.URL.Path)
-		http.NotFound(w, r)
-	}))
-	defer server.Close()
+		return nil, errors.New("unexpected OAuth request")
+	})
 
-	config, _ := newOAuthTestCmdConfig(t, server.URL)
+	config, _, _ := newOAuthTestCmdConfig(t)
 	stubOAuthLogin(t, func(_ context.Context, _ oauth.LoginOptions) (*oauth.Token, error) {
 		return &oauth.Token{AccessToken: "doo_v1_access"}, nil
 	})
@@ -220,24 +221,27 @@ func TestRunAuthLoginDoesNotCallTheAuthorizationServerBeforeTheBrowser(t *testin
 	assert.Empty(t, requests, "endpoints are derived locally, so no metadata or registration request is made")
 }
 
-func TestRunAuthLoginHonorsClientIDFlag(t *testing.T) {
-	config, _ := newOAuthTestCmdConfig(t, "https://cloud.example.com")
-	config.Doit.Set(config.NS, doctl.ArgOAuthClientID, "staging-client")
+func TestRunAuthLoginRejectsUnmanagedOAuthOptions(t *testing.T) {
+	for _, tt := range []struct{ flag, value, message string }{
+		{doctl.ArgOAuthServer, "https://cloud.example.com", "managed login requires DigitalOcean"},
+		{doctl.ArgOAuthClientID, "staging-client", "managed login requires the DigitalOcean client"},
+	} {
+		t.Run(tt.flag, func(t *testing.T) {
+			config, _, fixture := newOAuthTestCmdConfig(t)
+			config.Doit.Set(config.NS, tt.flag, tt.value)
+			stubOAuthLogin(t, func(context.Context, oauth.LoginOptions) (*oauth.Token, error) {
+				t.Fatal("login started with unmanaged OAuth options")
+				return nil, nil
+			})
 
-	var capturedOpts oauth.LoginOptions
-	stubOAuthLogin(t, func(_ context.Context, opts oauth.LoginOptions) (*oauth.Token, error) {
-		capturedOpts = opts
-		return &oauth.Token{AccessToken: "doo_v1_access", RefreshToken: "dor_v1_refresh"}, nil
-	})
-
-	require.NoError(t, RunAuthLogin(config))
-
-	assert.Equal(t, "staging-client", capturedOpts.ClientID)
-	assert.Equal(t, "staging-client", loadOAuthTokenState(doctl.ArgDefaultContext).ClientID)
+			require.EqualError(t, RunAuthLogin(config), tt.message)
+			assert.Empty(t, fixture.observedRequests())
+		})
+	}
 }
 
 func TestRunAuthLoginClientIDAppliesOnlyToThisInvocation(t *testing.T) {
-	config, _ := newOAuthTestCmdConfig(t, "https://cloud.example.com")
+	config, _, _ := newOAuthTestCmdConfig(t)
 	// Left behind in the config file by an earlier version of
 	// `doctl auth login --client-id staging-client`.
 	config.Doit.Set(config.NS, doctl.ArgOAuthClientID, "staging-client")
@@ -255,7 +259,7 @@ func TestRunAuthLoginClientIDAppliesOnlyToThisInvocation(t *testing.T) {
 }
 
 func TestRunAuthLoginRejectsAnEmptyClientID(t *testing.T) {
-	config, _ := newOAuthTestCmdConfig(t, "https://cloud.example.com")
+	config, _, _ := newOAuthTestCmdConfig(t)
 	config.Doit.Set(config.NS, doctl.ArgOAuthClientID, "")
 
 	err := RunAuthLogin(config)
@@ -265,7 +269,7 @@ func TestRunAuthLoginRejectsAnEmptyClientID(t *testing.T) {
 }
 
 func TestRunAuthLoginExplainsARejectedClient(t *testing.T) {
-	config, token := newOAuthTestCmdConfig(t, "https://cloud.example.com")
+	config, token, _ := newOAuthTestCmdConfig(t)
 	stubOAuthLogin(t, func(_ context.Context, _ oauth.LoginOptions) (*oauth.Token, error) {
 		return nil, &oauth.AuthorizationError{Code: "invalid_client"}
 	})
@@ -278,7 +282,7 @@ func TestRunAuthLoginExplainsARejectedClient(t *testing.T) {
 }
 
 func TestRunAuthLoginNoBrowserAppliesOnlyToThisInvocation(t *testing.T) {
-	config, _ := newOAuthTestCmdConfig(t, "https://cloud.example.com")
+	config, _, _ := newOAuthTestCmdConfig(t)
 	// Left behind in the config file by an earlier version of
 	// `doctl auth login --no-browser`.
 	config.Doit.Set(config.NS, doctl.ArgOAuthNoBrowser, true)
@@ -295,7 +299,7 @@ func TestRunAuthLoginNoBrowserAppliesOnlyToThisInvocation(t *testing.T) {
 }
 
 func TestRunAuthLoginHonorsNoBrowserFlag(t *testing.T) {
-	config, _ := newOAuthTestCmdConfig(t, "https://cloud.example.com")
+	config, _, _ := newOAuthTestCmdConfig(t)
 	config.Doit.Set(config.NS, doctl.ArgOAuthNoBrowser, true)
 
 	var capturedOpts oauth.LoginOptions
@@ -309,7 +313,7 @@ func TestRunAuthLoginHonorsNoBrowserFlag(t *testing.T) {
 }
 
 func TestRunAuthLoginRequestsTheGivenScopes(t *testing.T) {
-	config, _ := newOAuthTestCmdConfig(t, "https://cloud.example.com")
+	config, _, _ := newOAuthTestCmdConfig(t)
 	config.Doit.Set(config.NS, doctl.ArgOAuthScopes, "read write")
 
 	var capturedOpts oauth.LoginOptions
@@ -324,7 +328,7 @@ func TestRunAuthLoginRequestsTheGivenScopes(t *testing.T) {
 }
 
 func TestRunAuthLoginScopeAppliesOnlyToThisInvocation(t *testing.T) {
-	config, _ := newOAuthTestCmdConfig(t, "https://cloud.example.com")
+	config, _, _ := newOAuthTestCmdConfig(t)
 	// Left behind in the config file by an earlier version of
 	// `doctl auth login --scopes "read write"`.
 	config.Doit.Set(config.NS, doctl.ArgOAuthScopes, "read write")
@@ -341,7 +345,7 @@ func TestRunAuthLoginScopeAppliesOnlyToThisInvocation(t *testing.T) {
 }
 
 func TestRunAuthLoginSaveScopePersistsDefault(t *testing.T) {
-	config, _ := newOAuthTestCmdConfig(t, "https://cloud.example.com")
+	config, _, _ := newOAuthTestCmdConfig(t)
 	config.Doit.Set(config.NS, doctl.ArgOAuthScopes, "read write")
 	config.Doit.Set(config.NS, doctl.ArgOAuthSaveScope, true)
 
@@ -355,7 +359,7 @@ func TestRunAuthLoginSaveScopePersistsDefault(t *testing.T) {
 }
 
 func TestRunAuthLoginUsesSavedDefaultScopes(t *testing.T) {
-	config, _ := newOAuthTestCmdConfig(t, "https://cloud.example.com")
+	config, _, _ := newOAuthTestCmdConfig(t)
 	storeOAuthDefaultScopes("droplet:read account:read")
 
 	var capturedOpts oauth.LoginOptions
@@ -369,7 +373,7 @@ func TestRunAuthLoginUsesSavedDefaultScopes(t *testing.T) {
 }
 
 func TestRunAuthLoginExplicitScopeOverridesSavedDefault(t *testing.T) {
-	config, _ := newOAuthTestCmdConfig(t, "https://cloud.example.com")
+	config, _, _ := newOAuthTestCmdConfig(t)
 	storeOAuthDefaultScopes("read write")
 	config.Doit.Set(config.NS, doctl.ArgOAuthScopes, "droplet:read")
 
@@ -385,7 +389,7 @@ func TestRunAuthLoginExplicitScopeOverridesSavedDefault(t *testing.T) {
 }
 
 func TestRunAuthLoginSaveScopeClearsDefault(t *testing.T) {
-	config, _ := newOAuthTestCmdConfig(t, "https://cloud.example.com")
+	config, _, _ := newOAuthTestCmdConfig(t)
 	storeOAuthDefaultScopes("read write")
 	config.Doit.Set(config.NS, doctl.ArgOAuthScopes, "")
 	config.Doit.Set(config.NS, doctl.ArgOAuthSaveScope, true)
@@ -399,7 +403,7 @@ func TestRunAuthLoginSaveScopeClearsDefault(t *testing.T) {
 }
 
 func TestRunAuthLoginSaveScopeRequiresScopeFlag(t *testing.T) {
-	config, _ := newOAuthTestCmdConfig(t, "https://cloud.example.com")
+	config, _, _ := newOAuthTestCmdConfig(t)
 	config.Doit.Set(config.NS, doctl.ArgOAuthSaveScope, true)
 
 	err := RunAuthLogin(config)
@@ -408,7 +412,7 @@ func TestRunAuthLoginSaveScopeRequiresScopeFlag(t *testing.T) {
 }
 
 func TestRunAuthLoginFailure(t *testing.T) {
-	config, token := newOAuthTestCmdConfig(t, "https://cloud.example.com")
+	config, token, _ := newOAuthTestCmdConfig(t)
 	stubOAuthLogin(t, func(_ context.Context, opts oauth.LoginOptions) (*oauth.Token, error) {
 		return nil, &oauth.AuthorizationError{Code: "access_denied"}
 	})
@@ -422,29 +426,32 @@ func TestRunAuthLoginFailure(t *testing.T) {
 }
 
 func TestRefreshExpiredOAuthToken(t *testing.T) {
-	tokenEndpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.NoError(t, r.ParseForm())
+	endpoint := oauth.ServerMetadataFor(oauth.DefaultIssuer).TokenEndpoint
+	stubOAuthTransport(t, func(r *http.Request) (*http.Response, error) {
+		assert.Equal(t, endpoint, r.URL.String())
 		assert.Equal(t, "refresh_token", r.FormValue("grant_type"))
-		assert.Equal(t, "dor_v1_old", r.FormValue("refresh_token"))
-
-		w.Header().Set("Content-Type", "application/json")
-		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
-			"access_token":  "doo_v1_new",
-			"refresh_token": "dor_v1_new",
-			"expires_in":    3600,
-		}))
-	}))
-	defer tokenEndpoint.Close()
+		status, body := http.StatusOK, `{"access_token":"doo_v1_new","refresh_token":"dor_v1_new","expires_in":3600}`
+		if r.FormValue("refresh_token") == "revoked" {
+			status, body = http.StatusUnauthorized, `{"error":"invalid_grant"}`
+		} else {
+			assert.Equal(t, "dor_v1_old", r.FormValue("refresh_token"))
+		}
+		return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(bytes.NewBufferString(body))}, nil
+	})
 
 	t.Run("renews an expired token", func(t *testing.T) {
-		config, token := newOAuthTestCmdConfig(t, tokenEndpoint.URL)
-		storeOAuthTokenState(doctl.ArgDefaultContext, &oauthTokenState{
-			Issuer:        tokenEndpoint.URL,
-			ClientID:      "client-1",
-			TokenEndpoint: tokenEndpoint.URL,
+		config, token, fixture := newOAuthTestCmdConfig(t)
+		stub := withStubConfigFile(t, "context: default\n")
+		old := fixture.seed(t, doctl.ArgDefaultContext, managedSession{Token: "doo_v1_old", OAuth: &oauthTokenState{
+			Issuer:        oauth.DefaultIssuer,
+			ClientID:      oauth.DefaultClientID,
+			TokenEndpoint: endpoint,
 			RefreshToken:  "dor_v1_old",
 			ExpiresAt:     time.Now().Add(-time.Minute),
-		})
+		}})
+		previousToken := viper.Get(doctl.ArgAccessToken)
+		t.Cleanup(func() { viper.Set(doctl.ArgAccessToken, previousToken) })
+		require.NoError(t, loadManagedSession(doctl.ArgDefaultContext))
 
 		require.NoError(t, refreshExpiredOAuthToken(config))
 
@@ -454,12 +461,23 @@ func TestRefreshExpiredOAuthToken(t *testing.T) {
 		require.NotNil(t, state)
 		assert.Equal(t, "dor_v1_new", state.RefreshToken)
 		assert.True(t, state.ExpiresAt.After(time.Now()))
+		saved := fixture.session(t, doctl.ArgDefaultContext)
+		require.NotNil(t, saved)
+		require.NotNil(t, saved.OAuth)
+		assert.Equal(t, *token, saved.Token)
+		assert.Equal(t, state.RefreshToken, saved.OAuth.RefreshToken)
+		assert.WithinDuration(t, state.ExpiresAt, saved.OAuth.ExpiresAt, time.Second)
+		requests := fixture.observedRequests()
+		require.Len(t, requests, 2)
+		assert.Equal(t, "save", requests[1].Op)
+		assert.Equal(t, &old, requests[1].Expected)
+		assert.Equal(t, "context: default\n", stub.String())
 	})
 
 	t.Run("leaves a valid token alone", func(t *testing.T) {
-		config, token := newOAuthTestCmdConfig(t, tokenEndpoint.URL)
+		config, token, _ := newOAuthTestCmdConfig(t)
 		storeOAuthTokenState(doctl.ArgDefaultContext, &oauthTokenState{
-			TokenEndpoint: tokenEndpoint.URL,
+			TokenEndpoint: endpoint,
 			RefreshToken:  "dor_v1_old",
 			ExpiresAt:     time.Now().Add(time.Hour),
 		})
@@ -470,7 +488,7 @@ func TestRefreshExpiredOAuthToken(t *testing.T) {
 	})
 
 	t.Run("ignores contexts without an OAuth session", func(t *testing.T) {
-		config, token := newOAuthTestCmdConfig(t, tokenEndpoint.URL)
+		config, token, _ := newOAuthTestCmdConfig(t)
 
 		require.NoError(t, refreshExpiredOAuthToken(config))
 
@@ -478,9 +496,9 @@ func TestRefreshExpiredOAuthToken(t *testing.T) {
 	})
 
 	t.Run("ignores a token supplied for this command", func(t *testing.T) {
-		config, token := newOAuthTestCmdConfig(t, tokenEndpoint.URL)
+		config, token, _ := newOAuthTestCmdConfig(t)
 		storeOAuthTokenState(doctl.ArgDefaultContext, &oauthTokenState{
-			TokenEndpoint: tokenEndpoint.URL,
+			TokenEndpoint: endpoint,
 			RefreshToken:  "dor_v1_old",
 			ExpiresAt:     time.Now().Add(-time.Minute),
 		})
@@ -494,17 +512,10 @@ func TestRefreshExpiredOAuthToken(t *testing.T) {
 	})
 
 	t.Run("explains how to recover when the refresh token is rejected", func(t *testing.T) {
-		rejecting := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusUnauthorized)
-			require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"error": "invalid_grant"}))
-		}))
-		defer rejecting.Close()
-
-		config, _ := newOAuthTestCmdConfig(t, rejecting.URL)
+		config, _, fixture := newOAuthTestCmdConfig(t)
 		storeOAuthTokenState(doctl.ArgDefaultContext, &oauthTokenState{
-			TokenEndpoint: rejecting.URL,
-			RefreshToken:  "dor_v1_old",
+			TokenEndpoint: endpoint,
+			RefreshToken:  "revoked",
 			ExpiresAt:     time.Now().Add(-time.Minute),
 		})
 
@@ -512,6 +523,7 @@ func TestRefreshExpiredOAuthToken(t *testing.T) {
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "doctl auth login")
+		assert.Empty(t, fixture.observedRequests())
 	})
 }
 
@@ -535,17 +547,20 @@ oauth-tokens:
 	viper.Set(doctl.ArgAccessToken, "dop_v1_pat")
 	t.Cleanup(func() { viper.Set(doctl.ArgAccessToken, previousToken) })
 
-	withTestClient(t, func(config *CmdConfig, tm *tcMocks) {
-		tm.oauth.EXPECT().TokenInfo(gomock.Any()).Return(&do.OAuthTokenInfo{}, nil)
+	withAuthInitClient(t, func(config *CmdConfig, tm *tcMocks, fixture *fixtureBroker) {
+		tm.oauth.EXPECT().TokenInfo(TokenValidationServer).Return(&do.OAuthTokenInfo{}, nil)
+		fixture.seed(t, doctl.ArgDefaultContext, managedSession{Token: "doo_v1_old", OAuth: loadOAuthTokenState(doctl.ArgDefaultContext)})
 
 		err := RunAuthInit(func() (string, error) { return "", nil })(config)
 		require.NoError(t, err)
+		assert.Equal(t, &managedSession{Token: "dop_v1_pat"}, fixture.session(t, doctl.ArgDefaultContext))
 	})
 
 	assert.Nil(t, loadOAuthTokenState(doctl.ArgDefaultContext))
 
 	written := stub.settings(t)
-	assert.Equal(t, "dop_v1_pat", written[doctl.ArgAccessToken])
+	assert.Equal(t, "", written[doctl.ArgAccessToken])
+	assert.NotContains(t, stub.String(), "dop_v1_pat")
 	assert.Equal(t, map[any]any{"work": map[any]any{"refresh-token": "dor_v1_work"}}, written[oauthTokensConfigKey])
 }
 
@@ -558,8 +573,11 @@ oauth-tokens:
     refresh-token: dor_v1_work
 `)
 	defer withContext(t, "work")()
+	fixture := newFixtureBroker(t)
+	fixture.seed(t, "work", managedSession{Token: "doo_v1_work", OAuth: &oauthTokenState{RefreshToken: "dor_v1_work"}})
 
 	require.NoError(t, RunAuthRemove(&CmdConfig{Out: io.Discard}))
+	assert.Nil(t, fixture.session(t, "work"))
 
 	written := stub.settings(t)
 	assert.NotContains(t, stub.String(), "doo_v1_work")
@@ -606,9 +624,9 @@ func TestOAuthTokenStateNeedsRefresh(t *testing.T) {
 }
 
 // newOAuthTestCmdConfig returns a command config wired to an isolated view of
-// the doctl configuration, along with a pointer to the access token the
-// command stores for the current context.
-func newOAuthTestCmdConfig(t *testing.T, issuer string) (*CmdConfig, *string) {
+// the doctl configuration, a pointer to its in-memory access token, and a
+// disposable credential broker.
+func newOAuthTestCmdConfig(t *testing.T) (*CmdConfig, *string, *fixtureBroker) {
 	t.Helper()
 
 	resetOAuthConfig(t)
@@ -625,16 +643,16 @@ func newOAuthTestCmdConfig(t *testing.T, issuer string) (*CmdConfig, *string) {
 		initServices:          func(*CmdConfig) error { return nil },
 	}
 
-	doitConfig.Set(config.NS, doctl.ArgOAuthServer, issuer)
 	doitConfig.Set(config.NS, doctl.ArgOAuthTimeout, time.Minute)
 
-	return config, &storedToken
+	return config, &storedToken, newFixtureBroker(t)
 }
 
 // resetOAuthConfig isolates a test from the global viper configuration the
 // commands package writes to.
 func resetOAuthConfig(t *testing.T) {
 	t.Helper()
+	t.Setenv("DIGITALOCEAN_ACCESS_TOKEN", "")
 
 	previousContext := Context
 	previousTokens := viper.Get(oauthTokensConfigKey)

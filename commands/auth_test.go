@@ -25,7 +25,6 @@ import (
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/mock/gomock"
 	yaml "gopkg.in/yaml.v2"
 )
 
@@ -57,7 +56,8 @@ func TestAuthInitHelpCoversAMDAndDigitalOceanTokens(t *testing.T) {
 }
 
 func TestAuthInit(t *testing.T) {
-	viper.Set(doctl.ArgAccessToken, nil)
+	defer withStubConfig(t, map[string]any{doctl.ArgContext: doctl.ArgDefaultContext})()
+	defer withContext(t, "")()
 
 	retrieveUserTokenFunc := func() (string, error) {
 		return "valid-token", nil
@@ -65,11 +65,12 @@ func TestAuthInit(t *testing.T) {
 
 	withStubConfigFile(t, "")
 
-	withTestClient(t, func(config *CmdConfig, tm *tcMocks) {
-		tm.oauth.EXPECT().TokenInfo(gomock.Any()).Return(&do.OAuthTokenInfo{}, nil)
+	withAuthInitClient(t, func(config *CmdConfig, tm *tcMocks, fixture *fixtureBroker) {
+		tm.oauth.EXPECT().TokenInfo(TokenValidationServer).Return(&do.OAuthTokenInfo{}, nil)
 
 		err := RunAuthInit(retrieveUserTokenFunc)(config)
-		assert.NoError(t, err)
+		require.NoError(t, err)
+		assert.Equal(t, &managedSession{Token: "valid-token"}, fixture.session(t, doctl.ArgDefaultContext))
 	})
 }
 
@@ -87,15 +88,17 @@ func TestAuthInitWritesOnlyAuthSettings(t *testing.T) {
 
 	cfg := withStubConfigFile(t, "unrelated: keep-me\n")
 
-	withTestClient(t, func(config *CmdConfig, tm *tcMocks) {
-		tm.oauth.EXPECT().TokenInfo(gomock.Any()).Return(&do.OAuthTokenInfo{}, nil)
+	withAuthInitClient(t, func(config *CmdConfig, tm *tcMocks, fixture *fixtureBroker) {
+		tm.oauth.EXPECT().TokenInfo(TokenValidationServer).Return(&do.OAuthTokenInfo{}, nil)
 
 		err := RunAuthInit(retrieveUserTokenFunc)(config)
 		require.NoError(t, err)
 
 		written := cfg.settings(t)
 
-		assert.Equal(t, "valid-token", written[doctl.ArgAccessToken])
+		assert.Equal(t, "", written[doctl.ArgAccessToken])
+		assert.NotContains(t, cfg.String(), "valid-token")
+		assert.Equal(t, &managedSession{Token: "valid-token"}, fixture.session(t, doctl.ArgDefaultContext))
 		assert.Equal(t, "keep-me", written["unrelated"], "a key doctl did not touch must survive")
 
 		for _, key := range []string{"config", "dev", "http-retry-max", "output", "interactive"} {
@@ -118,8 +121,8 @@ func TestAuthInitWithProvidedToken(t *testing.T) {
 
 	cfg := withStubConfigFile(t, "")
 
-	withTestClient(t, func(config *CmdConfig, tm *tcMocks) {
-		tm.oauth.EXPECT().TokenInfo(gomock.Any()).Return(&do.OAuthTokenInfo{}, nil)
+	withAuthInitClient(t, func(config *CmdConfig, tm *tcMocks, fixture *fixtureBroker) {
+		tm.oauth.EXPECT().TokenInfo(TokenValidationServer).Return(&do.OAuthTokenInfo{}, nil)
 
 		err := RunAuthInit(retrieveUserTokenFunc)(config)
 		require.NoError(t, err)
@@ -127,7 +130,17 @@ func TestAuthInitWithProvidedToken(t *testing.T) {
 		// A token supplied by --access-token or the environment is still saved
 		// when init is what the user ran: saving a token is the whole job of
 		// the command. It is the other auth commands that must leave it alone.
-		assert.Equal(t, "valid-token", cfg.settings(t)[doctl.ArgAccessToken])
+		assert.Equal(t, &managedSession{Token: "valid-token"}, fixture.session(t, doctl.ArgDefaultContext))
+		assert.NotContains(t, cfg.String(), "valid-token")
+	})
+}
+
+func withAuthInitClient(t *testing.T, test func(*CmdConfig, *tcMocks, *fixtureBroker)) {
+	t.Helper()
+	fixture := newFixtureBroker(t)
+	withTestClient(t, func(config *CmdConfig, mocks *tcMocks) {
+		config.Doit.Set(config.NS, doctl.ArgTokenValidationServer, TokenValidationServer)
+		test(config, mocks, fixture)
 	})
 }
 
@@ -159,8 +172,11 @@ context: default
 }
 
 func TestAuthForcesLowercase(t *testing.T) {
-	viper.Set(doctl.ArgAccessToken, "valid-token")
-	defer viper.Set(doctl.ArgAccessToken, nil)
+	defer withStubConfig(t, map[string]any{
+		doctl.ArgContext:     "TestCapitalCase",
+		doctl.ArgAccessToken: "valid-token",
+	})()
+	defer withContext(t, "")()
 
 	retrieveUserTokenFunc := func() (string, error) {
 		return "", errors.New("should not have called this")
@@ -168,13 +184,13 @@ func TestAuthForcesLowercase(t *testing.T) {
 
 	withStubConfigFile(t, "")
 
-	withTestClient(t, func(config *CmdConfig, tm *tcMocks) {
-		tm.oauth.EXPECT().TokenInfo(gomock.Any()).Return(&do.OAuthTokenInfo{}, nil)
-
-		viper.Set("context", "TestCapitalCase")
+	withAuthInitClient(t, func(config *CmdConfig, tm *tcMocks, fixture *fixtureBroker) {
+		tm.oauth.EXPECT().TokenInfo(TokenValidationServer).Return(&do.OAuthTokenInfo{}, nil)
 
 		err := RunAuthInit(retrieveUserTokenFunc)(config)
-		assert.NoError(t, err)
+		require.NoError(t, err)
+		assert.Equal(t, &managedSession{Token: "valid-token"}, fixture.session(t, "testcapitalcase"))
+		assert.Nil(t, fixture.session(t, "TestCapitalCase"))
 
 		viper.Set("context", "contextDoesntExist")
 		err = RunAuthSwitch(config)
