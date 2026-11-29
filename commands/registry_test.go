@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -26,7 +27,9 @@ import (
 	"github.com/digitalocean/doctl/do"
 	"github.com/digitalocean/doctl/do/mocks"
 	"github.com/digitalocean/godo"
+	dockerconf "github.com/docker/cli/cli/config"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	k8sapiv1 "k8s.io/api/core/v1"
 	k8sscheme "k8s.io/client-go/kubernetes/scheme"
@@ -668,6 +671,7 @@ func TestRegistryKubernetesManifest(t *testing.T) {
 }
 
 func TestRegistryLogin(t *testing.T) {
+	stubDockerRegistryConfig(t)
 	tests := []struct {
 		name          string
 		expirySeconds int
@@ -739,6 +743,7 @@ func TestRegistryLogin(t *testing.T) {
 }
 
 func TestRegistryLogout(t *testing.T) {
+	stubDockerRegistryConfig(t)
 	withTestClient(t, func(config *CmdConfig, tm *tcMocks) {
 		config.Doit.Set(config.NS, doctl.ArgRegistryAuthorizationServerEndpoint, "http://example.com")
 		tm.registry.EXPECT().Endpoint().Return(do.RegistryHostname)
@@ -748,6 +753,16 @@ func TestRegistryLogout(t *testing.T) {
 		err := RunRegistryLogout(config)
 		assert.NoError(t, err)
 	})
+}
+
+func stubDockerRegistryConfig(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	// A fixture auth entry prevents Docker from discovering a host credential helper.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"auths":{"fixture.invalid":{}}}`), 0600))
+	previous := dockerconf.Dir()
+	dockerconf.SetDir(dir)
+	t.Cleanup(func() { dockerconf.SetDir(previous) })
 }
 
 func TestGarbageCollectionStart(t *testing.T) {
