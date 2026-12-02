@@ -50,7 +50,7 @@ func TestDigitalOceanSignupURLRedirectsToAuthorize(t *testing.T) {
 }
 
 func TestRunSignupWaitsForOAuthAndSavesToken(t *testing.T) {
-	config, token := newOAuthTestCmdConfig(t, oauth.DefaultIssuer)
+	config, token, broker := newOAuthTestCmdConfig(t)
 	var out bytes.Buffer
 	config.Out = &out
 
@@ -77,7 +77,10 @@ func TestRunSignupWaitsForOAuthAndSavesToken(t *testing.T) {
 	assert.Equal(t, oauth.DefaultSignupTimeout, capturedOpts.Timeout)
 	assert.Equal(t, oauth.DefaultClientID, capturedOpts.ClientID)
 	assert.Equal(t, "doo_v1_access", *token)
-	assert.Equal(t, "dor_v1_refresh", loadOAuthTokenState(doctl.ArgDefaultContext).RefreshToken)
+	state := loadOAuthTokenState(doctl.ArgDefaultContext)
+	require.NotNil(t, state)
+	assert.Equal(t, "dor_v1_refresh", state.RefreshToken)
+	assert.Equal(t, &managedSession{Token: *token, OAuth: state}, broker.session(t, doctl.ArgDefaultContext))
 	assert.Contains(t, out.String(), "Initiating account signup.")
 	assert.Contains(t, out.String(), "Creating an account and signing in to the default context")
 	assert.Contains(t, out.String(), "Credentials saved there will be replaced")
@@ -90,7 +93,7 @@ func TestRunSignupWaitsForOAuthAndSavesToken(t *testing.T) {
 }
 
 func TestRunSignupNoBrowserSkipsOpen(t *testing.T) {
-	config, _ := newOAuthTestCmdConfig(t, oauth.DefaultIssuer)
+	config, _, _ := newOAuthTestCmdConfig(t)
 	config.Doit.Set(config.NS, doctl.ArgOAuthNoBrowser, true)
 
 	var capturedOpts oauth.LoginOptions
@@ -104,7 +107,7 @@ func TestRunSignupNoBrowserSkipsOpen(t *testing.T) {
 }
 
 func TestRunSignupSwitchesToTheNamedContext(t *testing.T) {
-	config, _ := newOAuthTestCmdConfig(t, oauth.DefaultIssuer)
+	config, token, broker := newOAuthTestCmdConfig(t)
 	var out bytes.Buffer
 	config.Out = &out
 	Context = "deka"
@@ -120,13 +123,16 @@ func TestRunSignupSwitchesToTheNamedContext(t *testing.T) {
 	assert.Contains(t, out.String(), "Credentials saved there will be replaced")
 	assert.NotContains(t, out.String(), "No --context was passed")
 	assert.Equal(t, "deka", viper.GetString(doctl.ArgContext))
-	require.NotNil(t, loadOAuthTokenState("deka"))
-	assert.Equal(t, "dor_v1_refresh", loadOAuthTokenState("deka").RefreshToken)
+	state := loadOAuthTokenState("deka")
+	require.NotNil(t, state)
+	assert.Equal(t, "dor_v1_refresh", state.RefreshToken)
+	assert.Equal(t, &managedSession{Token: *token, OAuth: state}, broker.session(t, "deka"))
+	assert.Nil(t, broker.session(t, doctl.ArgDefaultContext))
 	assert.Nil(t, loadOAuthTokenState(doctl.ArgDefaultContext))
 }
 
 func TestRunSignupFailureDoesNotStoreToken(t *testing.T) {
-	config, token := newOAuthTestCmdConfig(t, oauth.DefaultIssuer)
+	config, token, broker := newOAuthTestCmdConfig(t)
 	stubOAuthLogin(t, func(_ context.Context, _ oauth.LoginOptions) (*oauth.Token, error) {
 		return nil, &oauth.AuthorizationError{Code: "access_denied"}
 	})
@@ -136,4 +142,5 @@ func TestRunSignupFailureDoesNotStoreToken(t *testing.T) {
 	assert.Contains(t, err.Error(), "access_denied")
 	assert.Empty(t, *token)
 	assert.Nil(t, loadOAuthTokenState(doctl.ArgDefaultContext))
+	assert.Empty(t, broker.observedRequests())
 }
