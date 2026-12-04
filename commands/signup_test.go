@@ -35,6 +35,7 @@ func TestSignupCommand(t *testing.T) {
 	assert.Contains(t, cmd.Long, "10 minutes")
 	assert.Contains(t, cmd.Long, "--context")
 	assert.Contains(t, cmd.Long, "--no-browser")
+	assert.Contains(t, cmd.Long, "log out there before running this command")
 	assert.Contains(t, cmd.Example, "doctl signup")
 	assert.Contains(t, cmd.Example, "doctl signup --context your-team")
 }
@@ -81,9 +82,9 @@ func TestRunSignupWaitsForOAuthAndSavesToken(t *testing.T) {
 	require.NotNil(t, state)
 	assert.Equal(t, "dor_v1_refresh", state.RefreshToken)
 	assert.Equal(t, &managedSession{Token: *token, OAuth: state}, broker.session(t, doctl.ArgDefaultContext))
+	assert.Contains(t, out.String(), "Checking the default doctl context...")
 	assert.Contains(t, out.String(), "Initiating account signup.")
 	assert.Contains(t, out.String(), "Creating an account and signing in to the default context")
-	assert.Contains(t, out.String(), "Credentials saved there will be replaced")
 	assert.Contains(t, out.String(), "No --context was passed")
 	assert.Contains(t, out.String(), "OAuth token exchange")
 	assert.Contains(t, out.String(), "Waiting for authorization and token exchange")
@@ -120,7 +121,6 @@ func TestRunSignupSwitchesToTheNamedContext(t *testing.T) {
 
 	assert.Contains(t, out.String(), "Initiating account signup.")
 	assert.Contains(t, out.String(), "Creating an account and signing in to the deka context")
-	assert.Contains(t, out.String(), "Credentials saved there will be replaced")
 	assert.NotContains(t, out.String(), "No --context was passed")
 	assert.Equal(t, "deka", viper.GetString(doctl.ArgContext))
 	state := loadOAuthTokenState("deka")
@@ -129,6 +129,108 @@ func TestRunSignupSwitchesToTheNamedContext(t *testing.T) {
 	assert.Equal(t, &managedSession{Token: *token, OAuth: state}, broker.session(t, "deka"))
 	assert.Nil(t, broker.session(t, doctl.ArgDefaultContext))
 	assert.Nil(t, loadOAuthTokenState(doctl.ArgDefaultContext))
+}
+
+func TestRunSignupRefusesWhenCurrentContextIsSignedIn(t *testing.T) {
+	tests := []struct {
+		name         string
+		config       string
+		viperContext string
+		flagContext  string
+		current      string
+	}{
+		{name: "default context", current: "default"},
+		{
+			name:         "context selected in the config",
+			config:       "context: work\n",
+			viperContext: "work",
+			current:      "work",
+		},
+		{
+			name:        "context passed with --context",
+			flagContext: "work",
+			current:     "work",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			config, token, broker := newOAuthTestCmdConfig(t)
+			var out bytes.Buffer
+			config.Out = &out
+			stub := withStubConfigFile(t, test.config)
+			if test.viperContext != "" {
+				viper.Set(doctl.ArgContext, test.viperContext)
+			}
+			Context = test.flagContext
+			broker.seed(t, test.current, managedSession{Token: "fixture-existing"})
+
+			stubOAuthLogin(t, func(_ context.Context, _ oauth.LoginOptions) (*oauth.Token, error) {
+				t.Fatal("signup must not start the OAuth flow when the current context is signed in")
+				return nil, nil
+			})
+
+			err := RunSignup(config)
+			require.Error(t, err)
+			assert.Contains(t, out.String(), "Checking the "+test.current+" doctl context...")
+			assert.NotContains(t, out.String(), "Initiating account signup.")
+			assert.Contains(t, err.Error(), "already signed in to doctl in the "+test.current+" context")
+			assert.Contains(t, err.Error(), "doctl auth login")
+			assert.Contains(t, err.Error(), "log out of the DigitalOcean control panel")
+			assert.Contains(t, err.Error(), "doctl signup --context <new-name>")
+			assert.Empty(t, *token)
+			assert.Equal(t, test.config, stub.String(), "the config file must be left as it was")
+			assert.Equal(t, &managedSession{Token: "fixture-existing"}, broker.session(t, test.current))
+		})
+	}
+}
+
+func TestRunSignupIntoANewContextWhileSignedInElsewhere(t *testing.T) {
+	config, token, broker := newOAuthTestCmdConfig(t)
+	var out bytes.Buffer
+	config.Out = &out
+	broker.seed(t, doctl.ArgDefaultContext, managedSession{Token: "fixture-existing"})
+	Context = "new-team"
+
+	stubOAuthLogin(t, func(_ context.Context, _ oauth.LoginOptions) (*oauth.Token, error) {
+		return &oauth.Token{AccessToken: "doo_v1_access", RefreshToken: "dor_v1_refresh"}, nil
+	})
+
+	require.NoError(t, RunSignup(config))
+	assert.Equal(t, "doo_v1_access", *token)
+	assert.NotContains(t, out.String(), "Credentials saved there will be replaced")
+	require.NotNil(t, loadOAuthTokenState("new-team"))
+	assert.Equal(t, &managedSession{Token: "fixture-existing"}, broker.session(t, doctl.ArgDefaultContext))
+}
+
+func TestRunSignupWarnsWhenTheDefaultContextWillBeReplaced(t *testing.T) {
+	config, _, broker := newOAuthTestCmdConfig(t)
+	var out bytes.Buffer
+	config.Out = &out
+	withStubConfigFile(t, "context: work\n")
+	viper.Set(doctl.ArgContext, "work")
+	broker.seed(t, doctl.ArgDefaultContext, managedSession{Token: "fixture-existing"})
+
+	stubOAuthLogin(t, func(_ context.Context, _ oauth.LoginOptions) (*oauth.Token, error) {
+		return &oauth.Token{AccessToken: "doo_v1_access", RefreshToken: "dor_v1_refresh"}, nil
+	})
+
+	require.NoError(t, RunSignup(config))
+	assert.Contains(t, out.String(), "Creating an account and signing in to the default context. Credentials saved there will be replaced.")
+}
+
+func TestRunSignupPreservesCredentialSavedDuringOAuth(t *testing.T) {
+	config, token, broker := newOAuthTestCmdConfig(t)
+	peerSession := managedSession{Token: "fixture-peer"}
+
+	stubOAuthLogin(t, func(_ context.Context, _ oauth.LoginOptions) (*oauth.Token, error) {
+		broker.seed(t, doctl.ArgDefaultContext, peerSession)
+		return &oauth.Token{AccessToken: "doo_v1_access", RefreshToken: "dor_v1_refresh"}, nil
+	})
+
+	require.ErrorContains(t, RunSignup(config), "fixture credential changed")
+	assert.Equal(t, &peerSession, broker.session(t, doctl.ArgDefaultContext))
+	assert.Empty(t, *token)
 }
 
 func TestRunSignupFailureDoesNotStoreToken(t *testing.T) {
@@ -142,5 +244,5 @@ func TestRunSignupFailureDoesNotStoreToken(t *testing.T) {
 	assert.Contains(t, err.Error(), "access_denied")
 	assert.Empty(t, *token)
 	assert.Nil(t, loadOAuthTokenState(doctl.ArgDefaultContext))
-	assert.Empty(t, broker.observedRequests())
+	assert.Equal(t, []fixtureBrokerRequest{{Op: "use", Profile: doctl.ArgDefaultContext}}, broker.observedRequests())
 }

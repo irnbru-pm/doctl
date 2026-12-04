@@ -162,7 +162,11 @@ func RunAuthLogin(c *CmdConfig) error {
 
 	template.Render(c.Out, `{{success checkmark}}{{nl}}{{nl}}`, nil)
 
-	if err := persistOAuthLoginResult(c, authContext, metadata, clientID, token, saveScope, scopes); err != nil {
+	previousSession, err := credentialRequest("use", authContext, nil)
+	if err != nil {
+		return err
+	}
+	if err := persistOAuthLoginResult(c, authContext, metadata, clientID, token, saveScope, scopes, previousSession); err != nil {
 		return err
 	}
 
@@ -177,38 +181,34 @@ func RunAuthLogin(c *CmdConfig) error {
 
 // persistOAuthLoginResult writes the access token and OAuth session for
 // authContext, switches to that context, and flushes the config file.
-func persistOAuthLoginResult(c *CmdConfig, authContext string, metadata *oauth.ServerMetadata, clientID string, token *oauth.Token, saveScope bool, scopes string) error {
+func persistOAuthLoginResult(c *CmdConfig, authContext string, metadata *oauth.ServerMetadata, clientID string, token *oauth.Token, saveScope bool, scopes string, previousSession *string) error {
 	cfg, err := loadConfigFile()
 	if err != nil {
 		return err
 	}
 
-	c.setContextAccessToken(token.AccessToken)
-	cfg.setToken(authContext, "")
-	if token.RefreshToken == "" {
-		// Without a refresh token there is nothing to renew later, so make
-		// sure an earlier session is not left behind to be refreshed over the
-		// top of this one.
-		removeOAuthTokenState(authContext)
-		cfg.removeOAuthSession(authContext)
-	} else {
-		state := &oauthTokenState{
+	var state *oauthTokenState
+	if token.RefreshToken != "" {
+		state = &oauthTokenState{
 			Issuer:        metadata.Issuer,
 			ClientID:      clientID,
 			TokenEndpoint: metadata.TokenEndpoint,
 			RefreshToken:  token.RefreshToken,
 			Scope:         token.Scope,
-			ExpiresAt:     token.Expiry,
+			ExpiresAt:     token.Expiry.UTC().Truncate(time.Second),
 		}
+	}
+	priorSession = previousSession
+	if err = saveManagedSession(authContext, token.AccessToken, state); err != nil {
+		return err
+	}
+	c.setContextAccessToken(token.AccessToken)
+	cfg.setToken(authContext, "")
+	cfg.removeOAuthSession(authContext)
+	if state == nil {
+		removeOAuthTokenState(authContext)
+	} else {
 		storeOAuthTokenState(authContext, state)
-		cfg.removeOAuthSession(authContext)
-	}
-	priorSession, err = credentialRequest("use", authContext, nil)
-	if err != nil {
-		return err
-	}
-	if err = saveManagedSession(authContext, token.AccessToken, loadOAuthTokenState(authContext)); err != nil {
-		return err
 	}
 	if saveScope {
 		storeOAuthDefaultScopes(scopes)
