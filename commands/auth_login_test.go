@@ -54,6 +54,7 @@ func TestRunAuthLogin(t *testing.T) {
 	assert.Empty(t, capturedOpts.Scopes, "without --scopes the authorization screen decides the permissions")
 	assert.Equal(t, oauth.ServerMetadataFor(oauth.DefaultIssuer).TokenEndpoint, capturedOpts.Metadata.TokenEndpoint)
 	assert.False(t, capturedOpts.NoBrowser)
+	assert.Nil(t, capturedOpts.BrowserURL)
 
 	state := loadOAuthTokenState(doctl.ArgDefaultContext)
 	require.NotNil(t, state)
