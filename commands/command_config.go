@@ -210,7 +210,10 @@ func NewCmdConfig(ns string, dc doctl.Config, out io.Writer, args []string, init
 			c.HostedAgentTriggers = func() do.HostedAgentTriggersService {
 				return do.NewHostedAgentTriggersService(godoClient)
 			}
-			c.ActionGateway = func() do.ActionGatewayService { return do.NewActionGatewayService(godoClient) }
+			allowCustomActionGateway := accessTokenOverridden()
+			c.ActionGateway = func() do.ActionGatewayService {
+				return do.NewActionGatewayService(godoClient, allowCustomActionGateway)
+			}
 			c.Secrets = func() do.SecretsService { return do.NewSecretsService(godoClient) }
 			c.Signals = func() do.SignalsService { return do.NewSignalsService(godoClient) }
 			return nil

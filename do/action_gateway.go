@@ -111,14 +111,15 @@ type ActionGatewayService interface {
 }
 
 type actionGatewayService struct {
-	client *godo.Client
+	client                  *godo.Client
+	allowCustomDataPlaneURL bool
 }
 
 var _ ActionGatewayService = (*actionGatewayService)(nil)
 
 // NewActionGatewayService creates an ActionGatewayService backed by godoClient.
-func NewActionGatewayService(godoClient *godo.Client) ActionGatewayService {
-	return &actionGatewayService{client: godoClient}
+func NewActionGatewayService(godoClient *godo.Client, allowCustomDataPlaneURL bool) ActionGatewayService {
+	return &actionGatewayService{client: godoClient, allowCustomDataPlaneURL: allowCustomDataPlaneURL}
 }
 
 func (s *actionGatewayService) ListTools(ctx context.Context, opt *godo.ActionGatewayToolListOptions) (*godo.ActionGatewayToolsResponse, error) {

@@ -397,6 +397,9 @@ func (s *actionGatewayService) doDataPlane(
 	if err != nil {
 		return nil, ActionGatewayDataPlaneHeaders{}, err
 	}
+	if !s.allowCustomDataPlaneURL && baseURL != DefaultActionGatewayDataPlaneURL {
+		return nil, ActionGatewayDataPlaneHeaders{}, fmt.Errorf("managed sessions require %s for Action Gateway. Use an explicit access token for a custom endpoint", DefaultActionGatewayDataPlaneURL)
+	}
 
 	endpointURL := baseURL + path
 	if len(query) > 0 {

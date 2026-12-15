@@ -88,6 +88,22 @@ func TestActionGatewayDataPlaneTargetValidate(t *testing.T) {
 	assert.Contains(t, err.Error(), "--version-id requires --endpoint-id")
 }
 
+func TestManagedActionGatewayRefusesCustomEndpoints(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("managed request reached a custom endpoint")
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	t.Cleanup(server.Close)
+	service := NewActionGatewayService(godo.NewClient(server.Client()), false)
+
+	_, err := service.ListDataPlaneTools(context.Background(), ActionGatewayDataPlaneTarget{BaseURL: server.URL}, nil)
+	require.ErrorContains(t, err, "managed sessions require "+DefaultActionGatewayDataPlaneURL)
+
+	t.Setenv(EnvActionGatewayDataPlaneURL, server.URL)
+	_, err = service.ListDataPlaneTools(context.Background(), ActionGatewayDataPlaneTarget{}, nil)
+	require.ErrorContains(t, err, "managed sessions require "+DefaultActionGatewayDataPlaneURL)
+}
+
 func TestActionGatewayDataPlane_DefaultEndpointAndHeaders(t *testing.T) {
 	var gotMethod, gotPath, gotEndpointHdr, gotSessionHdr, gotActorHdr string
 	var gotBody ActionGatewayDataPlaneSearchRequest
@@ -124,7 +140,7 @@ func TestActionGatewayDataPlane_DefaultEndpointAndHeaders(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	svc := NewActionGatewayService(godo.NewClient(srv.Client()))
+	svc := NewActionGatewayService(godo.NewClient(srv.Client()), true)
 	resp, err := svc.SearchDataPlaneTools(context.Background(), ActionGatewayDataPlaneTarget{
 		BaseURL: srv.URL,
 		ActorID: "alice@example.com",
@@ -167,7 +183,7 @@ func TestActionGatewayDataPlane_ListTools(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	svc := NewActionGatewayService(godo.NewClient(srv.Client()))
+	svc := NewActionGatewayService(godo.NewClient(srv.Client()), true)
 	resp, err := svc.ListDataPlaneTools(context.Background(), ActionGatewayDataPlaneTarget{
 		BaseURL:    srv.URL,
 		EndpointID: "ep-99",
@@ -208,7 +224,7 @@ func TestActionGatewayDataPlane_InvokeTools_NormalAndGated(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		svc := NewActionGatewayService(godo.NewClient(srv.Client()))
+		svc := NewActionGatewayService(godo.NewClient(srv.Client()), true)
 		resp, err := svc.InvokeTools(context.Background(), ActionGatewayDataPlaneTarget{
 			BaseURL:   srv.URL,
 			SessionID: "sess-1",
@@ -241,7 +257,7 @@ func TestActionGatewayDataPlane_InvokeTools_NormalAndGated(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		svc := NewActionGatewayService(godo.NewClient(srv.Client()))
+		svc := NewActionGatewayService(godo.NewClient(srv.Client()), true)
 		resp, err := svc.InvokeTools(context.Background(), ActionGatewayDataPlaneTarget{BaseURL: srv.URL}, &ActionGatewayInvokeRequest{
 			Tools: []ActionGatewayInvokeCall{{Tool: "exa_web_search"}},
 		})
@@ -270,7 +286,7 @@ func TestActionGatewayDataPlane_ExecuteCode(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	svc := NewActionGatewayService(godo.NewClient(srv.Client()))
+	svc := NewActionGatewayService(godo.NewClient(srv.Client()), true)
 	resp, err := svc.ExecuteCode(context.Background(), ActionGatewayDataPlaneTarget{BaseURL: srv.URL}, &ActionGatewayCodeRequest{
 		Code: "print('hi')",
 	})
@@ -351,7 +367,7 @@ func TestActionGatewayDataPlane_DecideApprovalRoutes(t *testing.T) {
 			defer srv.Close()
 
 			tc.target.BaseURL = srv.URL
-			svc := NewActionGatewayService(godo.NewClient(srv.Client()))
+			svc := NewActionGatewayService(godo.NewClient(srv.Client()), true)
 			resp, err := svc.DecideApproval(context.Background(), tc.target, &tc.req)
 			require.NoError(t, err)
 			assert.Equal(t, tc.wantPath, gotPath)
@@ -363,7 +379,7 @@ func TestActionGatewayDataPlane_DecideApprovalRoutes(t *testing.T) {
 	}
 
 	t.Run("rejects invalid decide path", func(t *testing.T) {
-		svc := NewActionGatewayService(godo.NewClient(nil))
+		svc := NewActionGatewayService(godo.NewClient(nil), true)
 		for _, bad := range []string{
 			"https://evil.example/approvals/1",
 			"/approvals/",
@@ -396,7 +412,7 @@ func TestActionGatewayDataPlane_RefusesCrossOriginRedirect(t *testing.T) {
 	}))
 	defer origin.Close()
 
-	svc := NewActionGatewayService(godo.NewClient(origin.Client()))
+	svc := NewActionGatewayService(godo.NewClient(origin.Client()), true)
 	_, err := svc.ListDataPlaneTools(context.Background(), ActionGatewayDataPlaneTarget{BaseURL: origin.URL}, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "cross-origin redirect refused")
@@ -431,7 +447,7 @@ func TestActionGatewayDataPlane_StructuredErrorEnvelope(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	svc := NewActionGatewayService(godo.NewClient(srv.Client()))
+	svc := NewActionGatewayService(godo.NewClient(srv.Client()), true)
 	_, err := svc.SearchDataPlaneTools(context.Background(), ActionGatewayDataPlaneTarget{BaseURL: srv.URL}, &ActionGatewayDataPlaneSearchRequest{
 		Queries: []ActionGatewayDataPlaneSearchQuery{{UseCase: "x"}},
 	})
