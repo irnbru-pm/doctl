@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory(dir=output.parent) as temp:
         directory.mkdir(parents=True)
     worker = helpers / 'worker'
     run('go','test','-mod=vendor','./commands','-run','^TestIrnBruLoginAndRotate$','-timeout=60s',cwd=tree)
-    major, minor, patch = version.split('-irnbru.')[0].split('.')
+    major, minor, patch = version.split('+')[0].split('.')
     versions = {'Major': major, 'Minor': minor, 'Patch': patch, 'Label': 'release'}
     flags = ' '.join(f'-X github.com/digitalocean/doctl.{key}={value}' for key, value in versions.items())
     run('go','build','-ldflags',flags,'-mod=vendor','-trimpath','-buildvcs=false','-o',worker,'./cmd/doctl',cwd=tree)
@@ -42,7 +42,7 @@ with tempfile.TemporaryDirectory(dir=output.parent) as temp:
     run('clang++','-std=c++17','-fobjc-arc','-framework','Foundation','-framework','Security',
         f'-DTOOL="{tool}"',f'-DBUNDLE="{name}"','-D'+tool.upper(),src/'launcher.mm','-o',mac/tool)
     (contents/'Info.plist').write_bytes(plistlib.dumps(dict(CFBundleIdentifier='dev.mxcl.irnbru.'+tool,
-        CFBundleExecutable=tool,CFBundlePackageType='APPL',CFBundleVersion=version.split('-')[0], CFBundleShortVersionString=version)))
+        CFBundleExecutable=tool,CFBundlePackageType='APPL',CFBundleVersion=version.split('+')[0], CFBundleShortVersionString=version)))
     sign(worker, 'dev.mxcl.irnbru.' + tool + '.worker')
     sign(bundle)
     run('codesign','--verify','--deep','--strict',bundle)
